@@ -37,248 +37,88 @@ do
 end
 
 -- ==========================================================
---  rivals ac bypass
---  Standalone.
---  Neutralizes LocalScript3's per-server detection entry and
---  the ScriptContext error sink, and spoofs the debug.info
---  caller check inside CameraSecurity.GetCameraData.
+--  AC v3: hook EVERY LocalScript3 function, not just 32
 -- ==========================================================
 do
-	local genv = (type(getgenv) == "function" and getgenv()) or _G
-	genv.__nx = genv.__nx or {}
-	local B = genv.__nx.ac or {}
-	genv.__nx.ac = B
+    local genv = (type(getgenv) == "function" and getgenv()) or _G
+    genv.__nx = genv.__nx or {}
+    local AC = genv.__nx.ac or {}
+    genv.__nx.ac = AC
 
-	if B.loaded and type(B.restore) == "function" then
-		pcall(B.restore)
-	end
+    if AC.loaded and type(AC.restore) == "function" then pcall(AC.restore) end
+    AC.enabled, AC.loaded, AC.count, AC.hooked = true, true, 0, {}
 
-	B.flags = B.flags or 0
-	B.loaded = true
-	B.enabled = true
-	B.gen = (B.gen or 0) + 1
-	local gen = B.gen
+    local function isLS3(fn)
+        local ok, info = pcall(debug.getinfo, fn, "S")
+        return ok and info and type(info.source) == "string"
+            and info.source:find("LocalScript3", 1, true) ~= nil
+    end
 
-	if not B.installed then
-		B.installed = true
+    local function suppress(...) AC.count += 1; return nil end
 
-		task.spawn(function()
-			local ok_run, err_run = pcall(function()
-				local _cloneref = cloneref or function(o) return o end
-				local Players       = _cloneref(game:GetService("Players"))
-				local Lighting      = _cloneref(game:GetService("Lighting"))
-				local ScriptContext = _cloneref(game:GetService("ScriptContext"))
-				local lp = Players.LocalPlayer or Players.PlayerAdded:Wait()
+    local function hook_one(fn)
+        if AC.hooked[fn] or not isLS3(fn) then return end
+        local ok, orig = pcall(hookfunction, fn, suppress)
+        if ok and orig then AC.hooked[fn] = orig end
+    end
 
-				local function game_loaded()
-					if type(game.IsLoaded) ~= "function" then
-						return game.IsLoaded == true
-					end
-					local ok, res = pcall(game.IsLoaded, game)
-					return ok and res == true
-				end
+    local function scan()
+        if not AC.enabled or type(getgc) ~= "function" then return end
+        for _, v in ipairs(getgc(true)) do
+            if typeof(v) == "function" then hook_one(v)
+            elseif typeof(v) == "table" then
+                for _, f in pairs(v) do
+                    if typeof(f) == "function" then hook_one(f) end
+                end
+            end
+        end
+        -- CameraSecurity fallback (works even without getfenv)
+        for _, t in ipairs(getgc(true)) do
+            if typeof(t) == "table" and type(t.GetCameraData) == "function" then
+                pcall(hookfunction, t.GetCameraData, function()
+                    return workspace.CurrentCamera
+                end)
+            end
+        end
+        pcall(function()
+            local SC = cloneref(game:GetService("ScriptContext"))
+            if type(getconnections) == "function" then
+                for _, c in ipairs(getconnections(SC.Error)) do pcall(c.Disable, c) end
+            end
+            SC:SetTimeout(0)
+        end)
+    end
 
-				local function busy()
-					if not game_loaded() then return true end
-					if Lighting:FindFirstChild("LoadingScreen", true) then return true end
-					if lp.Character == nil then return true end
-					local pg = lp:FindFirstChild("PlayerGui")
-					if not pg then return true end
-					if pg:FindFirstChild("Shutdown") then return true end
-					local tg = pg:FindFirstChild("TeleportingGui")
-					local tp = tg and tg:FindFirstChild("Teleporting")
-					local box = tp and tp:FindFirstChild("Container")
-					if box and box.Visible == true then return true end
-					return false
-				end
+    -- Remote fallback: swallow detection remotes by name
+    if type(hookmetamethod) == "function" then
+        local mt = getrawmetatable(game)
+        local old = mt.__namecall
+        setreadonly(mt, false)
+        mt.__namecall = function(self, ...)
+            if getnamecallmethod() == "FireServer" and self:IsA("RemoteEvent") then
+                local n = string.lower(self.Name)
+                if n:find("detect") or n:find("anticheat") or n:find("ac_") then
+                    AC.count += 1; return
+                end
+            end
+            return old(self, ...)
+        end
+        setreadonly(mt, true)
+    end
 
-				if not game_loaded() then game.Loaded:Wait() end
-				while busy() do
-					task.wait()
-				end
+    task.spawn(function()
+        while AC.enabled do
+            pcall(scan)
+            print(("[AC] %d hooks | %d suppressed"):format(#AC.hooked, AC.count))
+            task.wait(2)
+        end
+    end)
 
-				local scripts = lp:WaitForChild("PlayerScripts", 20)
-				if scripts then scripts:WaitForChild("Controllers", 20) end
-				local gui = lp:WaitForChild("PlayerGui", 20)
-				if gui then gui:WaitForChild("MainGui", 20) end
-
-				if not B.enabled or B.gen ~= gen then return end
-
-				-- 1) kill the AC error sink
-				pcall(function()
-					if type(getconnections) == "function" then
-						for _, conn in ipairs(getconnections(ScriptContext.Error)) do
-							pcall(conn.Disable, conn)
-						end
-					end
-					ScriptContext:SetTimeout(0)
-				end)
-
-				if not B.enabled or B.gen ~= gen then return end
-
-				-- 2) hook the LocalScript3 detection entry selected by this server's JobId
-				if type(getgc) == "function" and type(hookfunction) == "function" and type(debug.getinfo) == "function" then
-					local expected = "=ReplicatedFirst.LocalScript3"
-					local ac_table
-					for _, obj in ipairs(getgc(true)) do
-						if typeof(obj) == "table" and rawlen(obj) == 32 then
-							local okmt, mt = pcall(getrawmetatable, obj)
-							if okmt and mt and rawlen(mt) == 0 then
-								local all = true
-								for i = 1, 32 do
-									local fn = rawget(obj, i)
-									if typeof(fn) ~= "function" then all = false break end
-									local info = debug.getinfo(fn)
-									if type(info) ~= "table" or info.source ~= expected then all = false break end
-								end
-								if all then
-									ac_table = obj
-									break
-								end
-							end
-						end
-					end
-
-					if ac_table then
-						local digits = tostring(game.JobId):gsub("%D", "")
-						local hash = 0
-						for i = 1, #digits do
-							hash = (hash * 31 + digits:byte(i) - 48) % 32
-						end
-						local target = rawget(ac_table, hash + 1)
-
-						local function describe(a)
-							if type(a) == "table" then
-								local out = {}
-								for i = 1, #a do
-									out[i] = tostring(a[i])
-								end
-								return table.concat(out, ",")
-							end
-							return tostring(a)
-						end
-
-						local wrapper = function(...)
-							local text = describe(select(1, ...))
-							B.flags += 1
-							B.last = text
-							if B.flags <= 20 then
-								warn("[ac] suppressed detection: " .. text)
-							end
-						end
-
-						local okh, original = pcall(hookfunction, target, wrapper)
-						if okh then
-							B.hooked = true
-							B._hook_wrapper = wrapper
-							B._hook_original = original
-						end
-					end
-				end
-
-				if not B.enabled or B.gen ~= gen then return end
-
-				-- 3) spoof CameraSecurity's debug.info caller checks
-				if type(getfenv) == "function" and type(setfenv) == "function" then
-					local function find_camera_fn()
-						if type(filtergc) == "function" then
-							local ok, list = pcall(filtergc, "table", { Keys = { "GetCameraData" } })
-							if ok and type(list) == "table" then
-								for _, t in ipairs(list) do
-									local fn = rawget(t, "GetCameraData")
-									if type(fn) == "function" then return fn end
-								end
-							end
-						end
-						if type(getgc) == "function" then
-							for _, t in ipairs(getgc(true)) do
-								if typeof(t) == "table" then
-									local fn = rawget(t, "GetCameraData")
-									if type(fn) == "function" then return fn end
-								end
-							end
-						end
-						return nil
-					end
-
-					local getCameraData = find_camera_fn()
-					if getCameraData then
-						local ok_env, env = pcall(getfenv, getCameraData)
-						if ok_env and type(env) == "table" then
-							local okmt, mt = pcall(getrawmetatable, env)
-							local index = (okmt and mt and mt.__index) or env
-							local real_debug = rawget(env, "debug")
-							if type(real_debug) ~= "table" and type(index) == "table" and type(index.debug) == "table" then
-								real_debug = index.debug
-							end
-							if type(real_debug) ~= "table" then
-								real_debug = debug
-							end
-
-							local info = real_debug.info
-							if type(info) == "function" then
-								local fake_source = "Players ." .. lp.Name .. ".PlayerScripts.Modules.ClientReplicatedClasses.ClientFighter"
-								local fake_debug = {
-									info = function(arg, opt, ...)
-										if type(arg) == "number" and arg == 2 and opt == "slf" then
-											return fake_source, 3, function() end
-										end
-										if type(arg) ~= "function" or opt ~= "s" then
-											return info(arg, opt, ...)
-										end
-										return fake_source
-									end,
-								}
-								local wrapped = setmetatable(
-									{ debug = setmetatable(fake_debug, { __index = real_debug }) },
-									{ __index = index }
-								)
-								if pcall(setfenv, getCameraData, wrapped) then
-									B.cam_spoofed = true
-									B._cam_fn = getCameraData
-									B._cam_env = env
-								end
-							end
-						end
-					end
-				end
-
-				if not B.hooked then
-					warn("[ac] bypass: LocalScript3 table not found")
-				end
-				if not B.cam_spoofed then
-					warn("[ac] bypass: CameraSecurity GetCameraData not found")
-				end
-				print("[ac] armed ::", B.hooked, B.cam_spoofed)
-			end)
-
-			if not ok_run then
-				warn("[ac] bypass failed: " .. tostring(err_run))
-			end
-		end)
-
-		B.restore = function()
-			B.enabled = false
-			B.loaded = false
-			B.installed = nil
-			if B._hook_wrapper then
-				if type(restorefunction) == "function" then
-					pcall(restorefunction, B._hook_wrapper)
-				elseif type(hookfunction) == "function" and type(B._hook_original) == "function" then
-					pcall(hookfunction, B._hook_wrapper, B._hook_original)
-				end
-				B._hook_wrapper = nil
-				B._hook_original = nil
-			end
-			if B._cam_fn and type(setfenv) == "function" then
-				pcall(setfenv, B._cam_fn, B._cam_env)
-			end
-			B._cam_fn = nil
-			B._cam_env = nil
-			B.hooked = false
-			B.cam_spoofed = false
-		end
-	end
+    AC.restore = function()
+        AC.enabled, AC.loaded = false, false
+        for fn, orig in pairs(AC.hooked) do pcall(hookfunction, fn, orig) end
+        AC.hooked = {}
+    end
 end
 
 local SLEEPY_UI_SOURCE = [=[if LPH_OBFUSCATED == nil then
